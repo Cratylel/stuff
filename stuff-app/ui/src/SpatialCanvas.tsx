@@ -1,11 +1,13 @@
-import { Badge, Box, Divider, Group, Slider, Stack, Text } from '@mantine/core';
+import { Button, Group, Slider, Stack, Text } from '@mantine/core';
 import Konva from 'konva';
-import { Layer, Line, Rect, Stage, Text as KonvaText, Transformer } from 'react-konva';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Layer, Line, Rect, Stage, Text as Label, Transformer } from 'react-konva';
+import { Fragment, useLayoutEffect, useRef, useState } from 'react';
 import { previewPlacement, updateNode, updateStockPlacement } from './api';
 import { elevationDragPosition, topDragPosition } from './drag';
 import { childrenOf, elevationProjection, mmToCm, topProjection } from './projection';
-import type { Point3, Size3, Snapshot, StockLot, StorageNode } from './types';
+import { fitSurface, useCanvasSize, usePalette } from './canvas';
+import { storageKindLabel } from './storage';
+import type { Point3, Size3, Snapshot, StorageNode } from './types';
 
 interface Props {
   snapshot: Snapshot;
@@ -16,343 +18,437 @@ interface Props {
   onNodeContextMenu: (id: string, x: number, y: number) => void;
   onSnapshot: (snapshot: Snapshot) => void;
   onError: (message: string) => void;
+  onOpenStock: (itemId: string, lotId: string) => void;
 }
 
-interface Geometry { position: Point3; size: Size3 }
-
-function useCanvasSize() {
-  const ref = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ width: 640, height: 480 });
-  useLayoutEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const resize = () => setSize({ width: Math.max(300, element.clientWidth), height: Math.max(300, element.clientHeight) });
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return { ref, ...size };
-}
-
-function useViewport() {
-  const [viewport, setViewport] = useState({ x: 0, y: 0, zoom: 1 });
-  const onWheel = (event: Konva.KonvaEventObject<WheelEvent>) => {
-    event.evt.preventDefault();
-    const stage = event.target.getStage();
-    const pointer = stage?.getPointerPosition();
-    if (!stage || !pointer) return;
-    setViewport((current) => {
-      const nextZoom = Math.max(0.35, Math.min(3.5, current.zoom * (event.evt.deltaY > 0 ? 0.9 : 1.1)));
-      const localX = (pointer.x - current.x) / current.zoom;
-      const localY = (pointer.y - current.y) / current.zoom;
-      return { zoom: nextZoom, x: pointer.x - localX * nextZoom, y: pointer.y - localY * nextZoom };
-    });
-  };
-  const onDragMove = (event: Konva.KonvaEventObject<DragEvent>) => {
-    if (event.target !== event.target.getStage()) return;
-    setViewport((current) => ({ ...current, x: event.target.x(), y: event.target.y() }));
-  };
-  return { viewport, stageProps: { x: viewport.x, y: viewport.y, scaleX: viewport.zoom, scaleY: viewport.zoom, draggable: true, onWheel, onDragMove } };
-}
-
-function geometryFor(nodes: StorageNode[]): Record<string, Geometry> {
-  return Object.fromEntries(nodes.filter((node) => node.placement && node.size).map((node) => [node.id, { position: node.placement!, size: node.size! }]));
-}
-
-function fitScale(parent: Size3, width: number, height: number, top: boolean): number {
-  const surfaceHeight = top ? parent.depth : parent.height;
-  return Math.max(0.015, Math.min((width - 64) / parent.width, (height - 64) / surfaceHeight, 0.5));
+interface Shape {
+  id: string;
+  label: string;
+  position: Point3;
+  size: Size3;
+  kind: string;
+  itemId?: string;
 }
 
 export function SpatialCanvas(props: Props) {
-  if (!props.workspace.size) return <CanvasEmpty message="This workspace has no dimensions yet." />;
-  if (props.workspace.kind === 'room') return <RoomCanvas {...props} />;
-  if (props.workspace.kind === 'rack') return <RackCanvas {...props} />;
-  if (props.workspace.kind === 'shelf') return <ShelfCanvas {...props} />;
-  if (props.workspace.kind === 'drawer') return <DrawerCanvas {...props} />;
-  if (props.workspace.kind === 'organizer') return <OrganizerWorkspace {...props} />;
-  return <StorageContents {...props} />;
-}
-
-function RoomCanvas(props: Props) {
-  return <TopDownCanvas {...props} title="Room · top-down" subtitle="Racks, room shelves, and fixtures share the room plane." />;
-}
-
-function DrawerCanvas(props: Props) {
-  return <TopDownCanvas {...props} title="Drawer · top view" subtitle="Usable drawer boundary; storage is placed in the drawer plane." />;
-}
-
-function OrganizerWorkspace({ snapshot, workspace, onSelect }: Props) {
-  const { ref, width, height } = useCanvasSize();
-  const viewport = useViewport();
-  const organizer = snapshot.organizers.find((instance) => instance.nodeId === workspace.id);
-  if (!organizer || !workspace.size || !organizer.compartments.length) return <StorageContents snapshot={snapshot} workspace={workspace} onSelect={onSelect} onOpenWorkspace={() => {}} onNodeContextMenu={() => {}} onSnapshot={() => {}} onError={() => {}} />;
-  const scale = fitScale(workspace.size, width, height, true);
-  const origin = { x: 30, y: 38 };
-  const itemById = new Map(snapshot.items.map((item) => [item.id, item]));
-  return <div className="canvas-workspace"><CanvasHeader title="Organizer · top view" subtitle="Each compartment shows its current stock. Click a cell to select the organizer." scale={scale} /><div ref={ref} className="konva-host"><Stage width={width} height={height} {...viewport.stageProps}><Layer><Rect x={origin.x} y={origin.y} width={workspace.size.width * scale} height={workspace.size.depth * scale} fill="#24272c" stroke="#508eb8" strokeWidth={1.5} />{organizer.compartments.map((cell) => { const lots = snapshot.stockLots.filter((lot) => lot.organizerId === organizer.id && lot.compartmentKey === cell.key); const label = lots.length ? lots.map((lot) => `${itemById.get(lot.itemId)?.name ?? 'Item'} · ${lot.quantity}`).join('\n') : 'Free'; return <><Rect key={cell.key} x={origin.x + cell.rect.x * scale} y={origin.y + cell.rect.y * scale} width={cell.rect.width * scale} height={cell.rect.depth * scale} fill={lots.length ? '#4d87ae' : '#34383e'} stroke="#d1d4d8" strokeWidth={1} onClick={() => onSelect(workspace.id)} /><KonvaText key={`${cell.key}-text`} x={origin.x + cell.rect.x * scale + 5} y={origin.y + cell.rect.y * scale + 5} width={Math.max(0, cell.rect.width * scale - 10)} text={label} fill="#f2f3f5" fontSize={11} listening={false} /></>; })}</Layer></Stage></div></div>;
-}
-
-function StorageContents({ snapshot, workspace }: Props) {
+  const { snapshot, workspace, onOpenWorkspace, onOpenStock } = props;
   const children = childrenOf(snapshot, workspace.id);
-  const lots = snapshot.stockLots.filter((lot) => lot.nodeId === workspace.id);
-  const itemById = new Map(snapshot.items.map((item) => [item.id, item]));
-  return <div className="canvas-workspace"><CanvasHeader title={`${workspace.name} · contents`} subtitle="This storage has no spatial compartment layout." scale={1} /><Stack gap={7} p="md"><Text size="xs" fw={700} tt="uppercase" c="dimmed">Contained storage</Text>{children.length ? children.map((child) => <Text key={child.id} size="sm">{child.name} <Text component="span" size="xs" c="dimmed">· {child.kind}</Text></Text>) : <Text size="sm" c="dimmed">No contained storage.</Text>}<Divider /><Text size="xs" fw={700} tt="uppercase" c="dimmed">Stock</Text>{lots.length ? lots.map((lot) => <Text key={lot.id} size="sm">{itemById.get(lot.itemId)?.name ?? 'Unknown item'} · {lot.quantity}</Text>) : <Text size="sm" c="dimmed">No direct stock.</Text>}</Stack></div>;
-}
-
-function TopDownCanvas({ snapshot, workspace, selectedId, onSelect, onOpenWorkspace, onNodeContextMenu, onSnapshot, onError, title, subtitle }: Props & { title: string; subtitle: string }) {
-  const { ref, width, height } = useCanvasSize();
-  const children = useMemo(() => childrenOf(snapshot, workspace.id).filter((node) => node.placement && node.size), [snapshot, workspace.id]);
-  const [geometry, setGeometry] = useState<Record<string, Geometry>>(() => geometryFor(children));
-  useEffect(() => setGeometry(geometryFor(children)), [snapshot.revision, workspace.id]);
-  const parentSize = workspace.size!;
-  const lots = spatialLots(snapshot, workspace.id);
-  const itemNames = new Map(snapshot.items.map((item) => [item.id, item.name]));
-  const scale = fitScale(parentSize, width, height, true);
-  const origin = { x: 30, y: 32 };
-  const canvasViewport = useViewport();
-  const commit = async (node: StorageNode, next: Geometry, snap = true) => {
+  const lots = snapshot.stockLots.filter((l) => l.nodeId === workspace.id);
+  const names = new Map(snapshot.items.map((item) => [item.id, item.name]));
+  const organizer = snapshot.organizers.find((o) => o.nodeId === workspace.id);
+  const spatial = workspace.spatialStock || workspace.kind === 'drawer';
+  const [cut, setCut] = useState<number>();
+  const [preview, setPreview] = useState<Shape>();
+  const [saving, setSaving] = useState(false);
+  const [selectedCell, setCell] = useState<string>();
+  const cell = organizer?.compartments.find((c) => c.key === selectedCell)?.key;
+  const size = workspace.size;
+  const shapes: Shape[] = [];
+  if (spatial) {
+    for (const node of children)
+      if (node.placement && node.size)
+        shapes.push({
+          id: node.id,
+          label: node.name,
+          kind: node.kind,
+          position: node.placement,
+          size: node.size,
+        });
+    for (const lot of lots)
+      if (lot.placement && lot.size)
+        shapes.push({
+          id: lot.id,
+          label: (names.get(lot.itemId) ?? 'Item') + ' × ' + lot.quantity,
+          kind: 'stock',
+          position: lot.placement,
+          size: lot.size,
+          itemId: lot.itemId,
+        });
+  }
+  for (const compartment of organizer?.compartments ?? []) {
+    const { x, y, width, depth } = compartment.rect;
+    const stock = lots.filter((l) => l.compartmentKey === compartment.key);
+    const contents = stock.map((l) => names.get(l.itemId) + ' × ' + l.quantity).join(', ');
+    shapes.push({
+      id: compartment.key,
+      label: 'Cell ' + compartment.key + ' · ' + (contents || 'Empty'),
+      kind: 'cell',
+      position: { x, y, z: 0 },
+      size: { width, depth, height: 1 },
+    });
+  }
+  const commit = async (shape: Shape, front: boolean, resize: boolean) => {
+    setSaving(true);
+    setPreview(shape);
     try {
-      const position = snap
-        ? (await previewPlacement({ parentId: workspace.id, nodeId: node.id, proposedPosition: next.position, size: next.size })).position
-        : next.position;
-      setGeometry((current) => ({ ...current, [node.id]: { ...next, position } }));
-      onSnapshot(await updateNode({ nodeId: node.id, placement: position, size: next.size }));
-    } catch (reason) { onError(String(reason)); }
+      if (shape.itemId) {
+        props.onSnapshot(await updateStockPlacement({ lotId: shape.id, placement: shape.position }));
+      } else {
+        let placement = shape.position;
+        if (!resize && !(shape.kind === 'shelf' && workspace.kind === 'rack')) {
+          const snapped = await previewPlacement({
+            parentId: workspace.id,
+            nodeId: shape.id,
+            proposedPosition: placement,
+            size: shape.size,
+          });
+          placement = front
+            ? { ...snapped.position, y: placement.y }
+            : { ...snapped.position, z: placement.z };
+        }
+        props.onSnapshot(
+          await updateNode({ nodeId: shape.id, placement, size: resize ? shape.size : undefined }),
+        );
+      }
+    } catch (error) {
+      props.onError(String(error));
+    } finally {
+      setPreview(undefined);
+      setSaving(false);
+    }
   };
-  const commitStock = async (lot: StockLot, position: Point3) => {
-    try { onSnapshot(await updateStockPlacement({ lotId: lot.id, placement: position })); } catch (reason) { onError(String(reason)); }
+  const rendered = shapes.map((shape) => (shape.id === preview?.id ? preview : shape));
+  const height = Math.min(cut ?? size?.height ?? 0, size?.height ?? 0);
+  const shelf = workspace.kind === 'shelf';
+  const rack = workspace.kind === 'rack';
+  const canvas = !!size && (spatial || !!organizer?.compartments.length);
+  const list = children.filter((n) => !canvas || !n.placement || !n.size);
+  const listLots = lots
+    .filter((l) => !canvas || !l.placement || !l.size)
+    .filter((l) => !cell || cell === l.compartmentKey);
+  const select = (shape: Shape) => {
+    if (shape.kind === 'cell') {
+      setCell(shape.id === cell ? undefined : shape.id);
+      props.onSelect(workspace.id);
+    } else if (shape.itemId) onOpenStock(shape.itemId, shape.id);
+    else props.onSelect(shape.id);
   };
+  const surface = (front: boolean) =>
+    size && (
+      <Surface
+        {...props}
+        size={size}
+        shapes={rendered}
+        front={front}
+        cut={height}
+        cell={cell}
+        onShape={select}
+        onPreview={setPreview}
+        onCommit={commit}
+        saving={saving}
+      />
+    );
   return (
     <div className="canvas-workspace">
-      <CanvasHeader title={title} subtitle={subtitle} scale={scale * canvasViewport.viewport.zoom} />
-      <div ref={ref} className="konva-host">
-        <Stage width={width} height={height} {...canvasViewport.stageProps} onMouseDown={(event) => { if (event.target === event.target.getStage()) onSelect(''); }}>
-          <Layer>
-            <Grid width={width} height={height} origin={origin} scale={scale} />
-            <Rect x={origin.x} y={origin.y} width={parentSize.width * scale} height={parentSize.depth * scale} fill="#24272c" stroke="#9fa7af" strokeWidth={1.5} cornerRadius={2} />
-            {children.map((node) => {
-              const current = geometry[node.id];
-              return current && <TopNode
-                key={node.id} node={node} geometry={current} scale={scale} origin={origin}
-                selected={selectedId === node.id} onSelect={onSelect} onOpen={onOpenWorkspace} onContextMenu={onNodeContextMenu}
-                onChange={(next) => setGeometry((all) => ({ ...all, [node.id]: next }))}
-                onCommit={(next, snap) => void commit(node, next, snap)} parentSize={parentSize}
-              />;
-            })}
-            {lots.map((lot) => <TopStock key={lot.id} lot={lot} label={`${itemNames.get(lot.itemId) ?? 'Item'} · ${lot.quantity}`} scale={scale} origin={origin} parentSize={parentSize} onCommit={(position) => void commitStock(lot, position)} />)}
-            <KonvaText x={origin.x + 8} y={origin.y + 8} text={`${workspace.name}  ${mmToCm(parentSize.width)} × ${mmToCm(parentSize.depth)} cm`} fill="#b5bac0" fontSize={11} />
-          </Layer>
-        </Stage>
-      </div>
-    </div>
-  );
-}
-
-function RackCanvas({ snapshot, workspace, selectedId, onSelect, onOpenWorkspace, onNodeContextMenu, onSnapshot, onError }: Props) {
-  const { ref, width, height } = useCanvasSize();
-  const children = useMemo(() => childrenOf(snapshot, workspace.id).filter((node) => node.kind === 'shelf' && node.placement && node.size), [snapshot, workspace.id]);
-  const [geometry, setGeometry] = useState<Record<string, Geometry>>(() => geometryFor(children));
-  useEffect(() => setGeometry(geometryFor(children)), [snapshot.revision, workspace.id]);
-  const parentSize = workspace.size!;
-  const lots = spatialLots(snapshot, workspace.id);
-  const itemNames = new Map(snapshot.items.map((item) => [item.id, item.name]));
-  const scale = fitScale(parentSize, width, height, false);
-  const origin = { x: 30, y: 32 };
-  const canvasViewport = useViewport();
-  const commit = async (node: StorageNode, next: Geometry) => {
-    try {
-      const position = (await previewPlacement({ parentId: workspace.id, nodeId: node.id, proposedPosition: next.position, size: next.size })).position;
-      setGeometry((current) => ({ ...current, [node.id]: { ...next, position } }));
-      onSnapshot(await updateNode({ nodeId: node.id, placement: position, size: next.size }));
-    } catch (reason) { onError(String(reason)); }
-  };
-  const commitStock = async (lot: StockLot, position: Point3) => {
-    try { onSnapshot(await updateStockPlacement({ lotId: lot.id, placement: position })); } catch (reason) { onError(String(reason)); }
-  };
-  return (
-    <div className="canvas-workspace">
-      <CanvasHeader title="Rack · front view" subtitle="Shelf bands and direct stock share the rack workspace." scale={scale * canvasViewport.viewport.zoom} />
-      <div ref={ref} className="konva-host">
-        <Stage width={width} height={height} {...canvasViewport.stageProps}>
-          <Layer>
-            <Grid width={width} height={height} origin={origin} scale={scale} />
-            <Rect x={origin.x} y={origin.y} width={parentSize.width * scale} height={parentSize.height * scale} fill="#24272c" stroke="#cf8b47" strokeWidth={1.5} />
-            {children.map((node) => {
-              const current = geometry[node.id];
-              return current && <ElevationNode key={node.id} node={node} geometry={current} scale={scale} origin={origin} selected={selectedId === node.id}
-                onSelect={onSelect} onOpen={onOpenWorkspace} onContextMenu={onNodeContextMenu} onChange={(next) => setGeometry((all) => ({ ...all, [node.id]: next }))}
-                onCommit={(next) => void commit(node, next)} parentSize={parentSize} />;
-            })}
-            {lots.map((lot) => <ElevationStock key={lot.id} lot={lot} label={`${itemNames.get(lot.itemId) ?? 'Item'} · ${lot.quantity}`} scale={scale} origin={origin} parentSize={parentSize} onCommit={(position) => void commitStock(lot, position)} />)}
-            <KonvaText x={origin.x + 8} y={origin.y + 8} text={`${workspace.name} · outer height ${mmToCm(parentSize.height)} cm`} fill="#b5bac0" fontSize={11} />
-          </Layer>
-        </Stage>
-      </div>
-    </div>
-  );
-}
-
-function ShelfCanvas({ snapshot, workspace, selectedId, onSelect, onOpenWorkspace, onNodeContextMenu, onSnapshot, onError }: Props) {
-  const [z, setZ] = useState<number>();
-  const { ref, width, height } = useCanvasSize();
-  const children = useMemo(() => childrenOf(snapshot, workspace.id).filter((node) => node.placement && node.size), [snapshot, workspace.id]);
-  const [geometry, setGeometry] = useState<Record<string, Geometry>>(() => geometryFor(children));
-  useEffect(() => setGeometry(geometryFor(children)), [snapshot.revision, workspace.id]);
-  const parentSize = workspace.size!;
-  const lots = spatialLots(snapshot, workspace.id);
-  const itemNames = new Map(snapshot.items.map((item) => [item.id, item.name]));
-  const scale = fitScale(parentSize, width, Math.floor(height * 0.62), true);
-  const origin = { x: 30, y: 32 };
-  const topViewport = useViewport();
-  const frontViewport = useViewport();
-  const commit = async (node: StorageNode, next: Geometry) => {
-    try {
-      const position = (await previewPlacement({ parentId: workspace.id, nodeId: node.id, proposedPosition: next.position, size: next.size })).position;
-      setGeometry((current) => ({ ...current, [node.id]: { ...next, position } }));
-      onSnapshot(await updateNode({ nodeId: node.id, placement: position, size: next.size }));
-    } catch (reason) { onError(String(reason)); }
-  };
-  const commitStock = async (lot: StockLot, position: Point3) => {
-    try { onSnapshot(await updateStockPlacement({ lotId: lot.id, placement: position })); } catch (reason) { onError(String(reason)); }
-  };
-  const maxZ = Math.max(1, parentSize.height);
-  const activeZ = z ?? maxZ;
-  return (
-    <div className="canvas-workspace shelf-workspace">
-      <CanvasHeader title="Shelf workspace" subtitle="Top view positions objects on the shelf; front view sets their height." scale={scale * topViewport.viewport.zoom} />
-      <div ref={ref} className="shelf-canvas-grid">
-        <div className="shelf-top-view">
-          <Text className="view-label" size="xs" c="dimmed" tt="uppercase">Top view · width and depth</Text><div className="z-control"><Text size="xs" c="dimmed">View height</Text><Slider size="xs" value={activeZ} onChange={setZ} min={0} max={maxZ} step={5} label={(value) => `${mmToCm(value)} cm`} /><Badge size="xs" variant="outline">{mmToCm(activeZ)} cm</Badge></div>
-          <Stage width={width} height={Math.floor(height * 0.62)} {...topViewport.stageProps}>
-            <Layer>
-              <Grid width={width} height={Math.floor(height * 0.62)} origin={origin} scale={scale} />
-              <Rect x={origin.x} y={origin.y} width={parentSize.width * scale} height={parentSize.depth * scale} fill="#24272c" stroke="#a08ac7" strokeWidth={1.5} dash={[5, 3]} />
-              {children.map((node) => {
-                const current = geometry[node.id];
-                if (!current) return null;
-                return <TopNode key={node.id} node={node} geometry={current} scale={scale} origin={origin} selected={selectedId === node.id} onSelect={onSelect} onOpen={onOpenWorkspace} onContextMenu={onNodeContextMenu}
-                  muted={current.position.z > activeZ} onChange={(next) => setGeometry((all) => ({ ...all, [node.id]: next }))} onCommit={(next) => void commit(node, next)} parentSize={parentSize} />;
-              })}
-              {lots.map((lot) => <TopStock key={lot.id} lot={lot} label={`${itemNames.get(lot.itemId) ?? 'Item'} · ${lot.quantity}`} scale={scale} origin={origin} parentSize={parentSize} muted={(lot.placement?.z ?? 0) > activeZ} onCommit={(position) => void commitStock(lot, position)} />)}
-              {children.map((node) => { const current = geometry[node.id]; if (!current) return null; const rect = topProjection(current.position, current.size, scale); return <KonvaText key={`${node.id}-overlay-label`} x={origin.x + rect.x + 5} y={origin.y + rect.y + 5} width={Math.max(0, rect.width - 10)} text={node.name} fontSize={Math.max(9, Math.min(13, rect.width / 8))} fill={current.position.z > activeZ ? '#7e838b' : '#f2f3f5'} listening={false} />; })}
-            </Layer>
-          </Stage>
+      <Group className="workspace-caption" justify="space-between">
+        <Text className="title-md">
+          {storageKindLabel(workspace.kind)} · {canvas ? (rack ? 'Front view' : 'Top view') : 'Contents'}
+        </Text>
+        {size && <Text c="dimmed">{[size.width, size.depth, size.height].map(mmToCm).join(' × ')} cm</Text>}
+      </Group>
+      {shelf && size && (
+        <div className="z-control">
+          <Text>View height</Text>
+          <Slider
+            thumbLabel="View height"
+            value={height}
+            onChange={setCut}
+            min={0}
+            max={size.height}
+            step={1}
+            label={(v) => mmToCm(v) + ' cm'}
+          />
+          <Text>{mmToCm(height)} cm</Text>
         </div>
-        <div className="shelf-side-view">
-          <Text size="xs" c="dimmed" tt="uppercase">Front view · width and height</Text>
-          <Stage width={width} height={Math.max(160, Math.floor(height * 0.38))} {...frontViewport.stageProps}>
-            <Layer>
-              <Rect x={origin.x} y={22} width={parentSize.width * scale} height={parentSize.height * scale} fill="#202328" stroke="#737a84" />
-              <Line points={[origin.x, 22 + (parentSize.height - activeZ) * scale, origin.x + parentSize.width * scale, 22 + (parentSize.height - activeZ) * scale]} stroke="#e1a661" dash={[4, 4]} />
-              {children.map((node) => {
-                const current = geometry[node.id];
-                if (!current) return null;
-                return <Rect key={node.id} x={origin.x + current.position.x * scale} y={22 + (parentSize.height - current.position.z - current.size.height) * scale} width={current.size.width * scale} height={current.size.height * scale} fill={colorFor(node.kind, .72)} stroke={selectedId === node.id ? '#f2b96d' : '#d1d4d8'} draggable
-                  onClick={() => onSelect(node.id)}
-                  onContextMenu={(event) => { event.evt.preventDefault(); event.cancelBubble = true; onSelect(node.id); onNodeContextMenu(node.id, event.evt.clientX, event.evt.clientY); }}
-                  onDragMove={(event) => setGeometry((all) => ({ ...all, [node.id]: { ...current, position: elevationDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - 22 }, scale, current.position, current.size, parentSize) } }))}
-                  onDragEnd={(event) => void commit(node, { ...current, position: elevationDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - 22 }, scale, current.position, current.size, parentSize) })} />;
-              })}
-              {lots.map((lot) => <ElevationStock key={lot.id} lot={lot} label={`${itemNames.get(lot.itemId) ?? 'Item'} · ${lot.quantity}`} scale={scale} origin={{ x: origin.x, y: 22 }} parentSize={parentSize} onCommit={(position) => void commitStock(lot, position)} />)}
-            </Layer>
-          </Stage>
-        </div>
-      </div>
+      )}
+      {canvas && surface(rack)}
+      {shelf && size && (
+        <>
+          <Text className="view-label">Front view</Text>
+          {surface(true)}
+        </>
+      )}
+      {(!canvas || !!list.length || !!listLots.length || cell) && (
+        <Stack gap="xs" className="contents">
+          {cell && (
+            <Group>
+              <Text>Cell {cell}</Text>
+              <Button variant="subtle" onClick={() => setCell(undefined)}>
+                Show all
+              </Button>
+            </Group>
+          )}
+          {list.map((node) => (
+            <button key={node.id} className="row-button" onClick={() => onOpenWorkspace(node.id)}>
+              {node.name} · {storageKindLabel(node.kind)}
+              {canvas ? ' · Unplaced' : ''}
+            </button>
+          ))}
+          {listLots.map((lot) => (
+            <button key={lot.id} className="row-button" onClick={() => onOpenStock(lot.itemId, lot.id)}>
+              {lot.compartmentKey && 'Cell ' + lot.compartmentKey + ' · '}
+              {names.get(lot.itemId)} × {lot.quantity}
+            </button>
+          ))}
+          {!listLots.length && !list.length && <Text c="dimmed">No stock here. Add stock in Inventory.</Text>}
+        </Stack>
+      )}
     </div>
   );
 }
 
-function spatialLots(snapshot: Snapshot, nodeId: string): StockLot[] {
-  return snapshot.stockLots.filter((lot) => lot.nodeId === nodeId && lot.placement && lot.size);
+interface SurfaceProps extends Props {
+  size: Size3;
+  shapes: Shape[];
+  front: boolean;
+  cut: number;
+  cell?: string;
+  saving: boolean;
+  onShape: (shape: Shape) => void;
+  onPreview: (shape: Shape) => void;
+  onCommit: (shape: Shape, front: boolean, resize: boolean) => void;
 }
 
-function TopStock({ lot, label, scale, origin, parentSize, onCommit, muted = false }: {
-  lot: StockLot; label: string; scale: number; origin: { x: number; y: number }; parentSize: Size3; onCommit: (position: Point3) => void; muted?: boolean;
-}) {
-  const position = lot.placement!;
-  const size = lot.size!;
-  const rect = topProjection(position, size, scale);
-  return <>
-    <Rect x={origin.x + rect.x} y={origin.y + rect.y} width={rect.width} height={rect.height} fill={muted ? '#4b826844' : '#4b8268'} stroke="#b7e1c8" strokeWidth={1.5} cornerRadius={2} draggable
-      onDragEnd={(event) => onCommit(topDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - origin.y }, scale, position, size, parentSize))} />
-    <KonvaText x={origin.x + rect.x + 4} y={origin.y + rect.y + 4} width={Math.max(0, rect.width - 8)} text={label} fill={muted ? '#8fa69a' : '#f1fff6'} fontSize={10} listening={false} />
-  </>;
-}
-
-function ElevationStock({ lot, label, scale, origin, parentSize, onCommit }: {
-  lot: StockLot; label: string; scale: number; origin: { x: number; y: number }; parentSize: Size3; onCommit: (position: Point3) => void;
-}) {
-  const position = lot.placement!;
-  const size = lot.size!;
-  const rect = elevationProjection(position, size, parentSize.height, scale);
-  return <>
-    <Rect x={origin.x + rect.x} y={origin.y + rect.y} width={rect.width} height={rect.height} fill="#4b8268" stroke="#b7e1c8" strokeWidth={1.5} cornerRadius={2} draggable
-      onDragEnd={(event) => onCommit(elevationDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - origin.y }, scale, position, size, parentSize))} />
-    <KonvaText x={origin.x + rect.x + 4} y={origin.y + rect.y + 3} width={Math.max(0, rect.width - 8)} text={label} fill="#f1fff6" fontSize={10} listening={false} />
-  </>;
-}
-
-function TopNode({ node, geometry, scale, origin, selected, onSelect, onOpen, onContextMenu, onChange, onCommit, parentSize, muted = false }: {
-  node: StorageNode; geometry: Geometry; scale: number; origin: { x: number; y: number }; selected: boolean; onSelect: (id: string) => void; onOpen: (id: string) => void; onContextMenu: (id: string, x: number, y: number) => void; onChange: (geometry: Geometry) => void; onCommit: (geometry: Geometry, snap?: boolean) => void; parentSize: Size3; muted?: boolean;
-}) {
-  const rectRef = useRef<Konva.Rect>(null);
-  const transformerRef = useRef<Konva.Transformer>(null);
-  useEffect(() => { if (selected && rectRef.current && transformerRef.current) transformerRef.current.nodes([rectRef.current]); }, [selected]);
-  const rect = topProjection(geometry.position, geometry.size, scale);
-  const updateFromNode = (target: Konva.Rect, commit = false) => {
-    const sx = target.scaleX(); const sy = target.scaleY();
-    const next: Geometry = {
-      position: topDragPosition({ x: target.x() - origin.x, y: target.y() - origin.y }, scale, geometry.position, geometry.size, parentSize),
-      size: { ...geometry.size, width: Math.max(10, Math.round(target.width() * sx / scale)), depth: Math.max(10, Math.round(target.height() * sy / scale)) },
-    };
-    target.scaleX(1); target.scaleY(1);
-    onChange(next);
-    if (commit) onCommit(next, false);
+function Surface({
+  size,
+  shapes,
+  front,
+  cut,
+  workspace,
+  cell,
+  selectedId,
+  onSelect,
+  onOpenWorkspace,
+  onNodeContextMenu,
+  onShape,
+  onPreview,
+  onCommit,
+  saving,
+}: SurfaceProps) {
+  const { ref, width, height } = useCanvasSize();
+  const palette = usePalette();
+  const [hover, setHover] = useState<string>();
+  const [view, setView] = useState({ x: 0, y: 0, zoom: 1 });
+  const rack = workspace.kind === 'rack';
+  const physicalHeight = rack
+    ? Math.max(size.height, ...shapes.map((s) => s.position.z + s.size.height))
+    : front
+      ? size.height
+      : size.depth;
+  const { scale, origin } = fitSurface(width, height, size.width, physicalHeight, palette.padding);
+  const wheel = (event: Konva.KonvaEventObject<WheelEvent>) => {
+    event.evt.preventDefault();
+    const pointer = event.target.getStage()?.getPointerPosition();
+    if (!pointer) return;
+    const zoom = Math.max(0.35, Math.min(8, view.zoom * (event.evt.deltaY > 0 ? 0.9 : 1.1)));
+    setView({
+      zoom,
+      x: pointer.x - ((pointer.x - view.x) * zoom) / view.zoom,
+      y: pointer.y - ((pointer.y - view.y) * zoom) / view.zoom,
+    });
   };
-  return <>
-    <Rect ref={rectRef} x={origin.x + rect.x} y={origin.y + rect.y} width={rect.width} height={rect.height} fill={colorFor(node.kind, muted ? .24 : 1)} stroke={selected ? '#f2b96d' : '#d1d4d8'} strokeWidth={selected ? 2 : 1} cornerRadius={2} draggable
-      onClick={(event) => { event.cancelBubble = true; onSelect(node.id); }} onContextMenu={(event) => { event.evt.preventDefault(); event.cancelBubble = true; onSelect(node.id); onContextMenu(node.id, event.evt.clientX, event.evt.clientY); }} onDblClick={() => ['room', 'rack', 'shelf', 'drawer', 'cell_less_organizer', 'organizer', 'box', 'bin', 'loose', 'custom'].includes(node.kind) && onOpen(node.id)}
-      onDragMove={(event) => onChange({ ...geometry, position: topDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - origin.y }, scale, geometry.position, geometry.size, parentSize) })}
-      onDragEnd={(event) => onCommit({ ...geometry, position: topDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - origin.y }, scale, geometry.position, geometry.size, parentSize) })}
-      onTransform={(event) => updateFromNode(event.target as Konva.Rect)} onTransformEnd={(event) => updateFromNode(event.target as Konva.Rect, true)} />
-    <KonvaText x={origin.x + rect.x + 5} y={origin.y + rect.y + 5} text={node.name} fontSize={Math.max(9, Math.min(13, rect.width / 8))} width={Math.max(0, rect.width - 10)} fill={muted ? '#7e838b' : '#f2f3f5'} listening={false} />
-    {selected && <Transformer ref={transformerRef} rotateEnabled={false} keepRatio={false} boundBoxFunc={(_, box) => (box.width < 12 || box.height < 12 ? _ : box)} />}
-  </>;
-}
-
-function ElevationNode({ node, geometry, scale, origin, selected, onSelect, onOpen, onContextMenu, onChange, onCommit, parentSize }: {
-  node: StorageNode; geometry: Geometry; scale: number; origin: { x: number; y: number }; selected: boolean; onSelect: (id: string) => void; onOpen: (id: string) => void; onContextMenu: (id: string, x: number, y: number) => void; onChange: (geometry: Geometry) => void; onCommit: (geometry: Geometry) => void; parentSize: Size3;
-}) {
-  const rect = elevationProjection(geometry.position, geometry.size, parentSize.height, scale);
-  return <>
-    <Rect x={origin.x + rect.x} y={origin.y + rect.y} width={rect.width} height={rect.height} fill="#6a5b84" stroke={selected ? '#f2b96d' : '#d3d5d9'} strokeWidth={selected ? 2 : 1} draggable
-      onClick={(event) => { event.cancelBubble = true; onSelect(node.id); }} onContextMenu={(event) => { event.evt.preventDefault(); event.cancelBubble = true; onSelect(node.id); onContextMenu(node.id, event.evt.clientX, event.evt.clientY); }} onDblClick={() => onOpen(node.id)}
-      onDragMove={(event) => onChange({ ...geometry, position: elevationDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - origin.y }, scale, geometry.position, geometry.size, parentSize) })}
-      onDragEnd={(event) => onCommit({ ...geometry, position: elevationDragPosition({ x: event.target.x() - origin.x, y: event.target.y() - origin.y }, scale, geometry.position, geometry.size, parentSize) })} />
-    <KonvaText x={origin.x + rect.x + 5} y={origin.y + rect.y + 4} text={`${node.name} · base ${mmToCm(geometry.position.z)} cm`} fill="#f2f3f5" fontSize={10} listening={false} />
-  </>;
-}
-
-function CanvasHeader({ title, subtitle, scale }: { title: string; subtitle: string; scale: number }) {
-  return <Group justify="space-between" className="workspace-caption"><Box><Text size="sm" fw={700}>{title}</Text><Text size="xs" c="dimmed">{subtitle}</Text></Box><Badge size="xs" variant="outline">Scale: 1 px = {mmToCm(1 / scale).toFixed(2)} cm</Badge></Group>;
-}
-
-function Grid({ width, height, origin, scale }: { width: number; height: number; origin: { x: number; y: number }; scale: number }) {
-  const spacing = Math.max(20, Math.round(100 * scale));
-  const lines = [] as React.ReactNode[];
-  for (let x = origin.x; x < width; x += spacing) lines.push(<Line key={`x${x}`} points={[x, 0, x, height]} stroke="#2c3036" strokeWidth={1} />);
-  for (let y = origin.y; y < height; y += spacing) lines.push(<Line key={`y${y}`} points={[0, y, width, y]} stroke="#2c3036" strokeWidth={1} />);
-  return <>{lines}</>;
-}
-
-function CanvasEmpty({ message }: { message: string }) {
-  return <Box className="empty-canvas"><Text c="dimmed">{message}</Text></Box>;
-}
-
-function colorFor(kind: string, alpha = 1): string {
-  const colors: Record<string, string> = { rack: '#bd7a3d', shelf: '#8071a4', fixture: '#72675d', cell_less_organizer: '#5e91a8', organizer: '#508eb8', drawer: '#705e98', box: '#65717d', bin: '#77856d', loose: '#686b70' };
-  const color = colors[kind] ?? '#4f6570';
-  return alpha === 1 ? color : `${color}${Math.round(alpha * 255).toString(16).padStart(2, '0')}`;
+  const selectedRect = useRef<Konva.Rect>(null);
+  const transformer = useRef<Konva.Transformer>(null);
+  const canResize =
+    !front &&
+    shapes.some(
+      (s) =>
+        s.id === selectedId &&
+        !s.itemId &&
+        s.kind !== 'organizer' &&
+        s.kind !== 'cell' &&
+        s.position.z <= cut,
+    );
+  useLayoutEffect(() => {
+    if (selectedRect.current && transformer.current) transformer.current.nodes([selectedRect.current]);
+  }, [selectedId, canResize, saving]);
+  const project = (shape: Shape) =>
+    front
+      ? elevationProjection(shape.position, shape.size, physicalHeight, scale)
+      : topProjection(shape.position, shape.size, scale);
+  const position = (target: Konva.Node, shape: Shape) => {
+    const point = { x: target.x() - origin.x, y: target.y() - origin.y };
+    if (rack && shape.kind === 'shelf') {
+      const z = Math.round(physicalHeight - point.y / scale - shape.size.height);
+      return { ...shape.position, z: Math.min(size.height, Math.max(0, z)) };
+    }
+    if (!front)
+      return { ...topDragPosition(point, scale, shape.position, shape.size, size), z: shape.position.z };
+    const proposed = elevationDragPosition(
+      { ...point, y: point.y - (physicalHeight - size.height) * scale },
+      scale,
+      shape.position,
+      shape.size,
+      size,
+    );
+    return { ...proposed, y: shape.position.y };
+  };
+  const boundsHeight = (front ? size.height : size.depth) * scale;
+  const bottom = origin.y + physicalHeight * scale;
+  const grid = 100 * 10 ** Math.ceil(Math.log10(24 / (100 * scale)));
+  const lines = [];
+  for (let x = grid; x < size.width; x += grid)
+    lines.push(
+      <Line
+        key={'x' + x}
+        points={[origin.x + x * scale, bottom - boundsHeight, origin.x + x * scale, bottom]}
+        strokeWidth={1}
+        stroke={palette.divider}
+        listening={false}
+      />,
+    );
+  for (let y = grid; y * scale < boundsHeight; y += grid)
+    lines.push(
+      <Line
+        key={'y' + y}
+        points={[origin.x, bottom - y * scale, origin.x + size.width * scale, bottom - y * scale]}
+        strokeWidth={1}
+        stroke={palette.divider}
+        listening={false}
+      />,
+    );
+  return (
+    <div className="konva-host" ref={ref}>
+      <Stage
+        width={width}
+        height={height}
+        x={view.x}
+        y={view.y}
+        scaleX={view.zoom}
+        scaleY={view.zoom}
+        draggable
+        onWheel={wheel}
+        onDragMove={(e) => {
+          if (e.target === e.target.getStage()) setView({ ...view, x: e.target.x(), y: e.target.y() });
+        }}
+        onClick={(e) => {
+          if (e.target === e.target.getStage()) onSelect(workspace.id);
+        }}
+      >
+        <Layer>
+          <Rect
+            x={origin.x}
+            y={bottom - boundsHeight}
+            width={size.width * scale}
+            height={boundsHeight}
+            fill={palette.surface}
+            stroke={palette.border}
+            strokeWidth={1}
+            onClick={() => onSelect(workspace.id)}
+          />
+          {lines}
+          {shapes
+            .slice()
+            .sort((a, b) => Number(a.id === selectedId) - Number(b.id === selectedId))
+            .map((shape) => {
+              const rect = project(shape);
+              const x = origin.x + rect.x,
+                y = origin.y + rect.y;
+              const isCell = shape.kind === 'cell';
+              const selected = isCell ? cell === shape.id : selectedId === shape.id;
+              const muted = !front && shape.position.z > cut;
+              const text =
+                shape.label +
+                (rack && shape.kind === 'shelf' ? ' · ' + mmToCm(shape.position.z) + ' cm' : '');
+              const start = () => {
+                if (!shape.itemId) onSelect(shape.id);
+              };
+              return (
+                <Fragment key={shape.id}>
+                  <Rect
+                    ref={selected && canResize ? selectedRect : undefined}
+                    x={x}
+                    y={y}
+                    width={rect.width}
+                    height={rect.height}
+                    fill={selected ? palette.selected : shape.itemId ? palette.stock : palette.group}
+                    stroke={selected ? palette.accent : shape.itemId ? palette.success : palette.border}
+                    strokeWidth={selected ? 2 : 1}
+                    listening={!muted}
+                    opacity={muted ? 0.2 : 1}
+                    draggable={!isCell && !saving}
+                    onMouseEnter={() => setHover(text)}
+                    onMouseLeave={() => setHover(undefined)}
+                    onClick={(e) => {
+                      if (e.evt.button === 0) onShape(shape);
+                    }}
+                    onDblClick={() => {
+                      if (!isCell && !shape.itemId && shape.kind !== 'fixture') onOpenWorkspace(shape.id);
+                    }}
+                    onContextMenu={(e) => {
+                      e.evt.preventDefault();
+                      e.evt.stopPropagation();
+                      if (!isCell && !shape.itemId) onNodeContextMenu(shape.id, e.evt.clientX, e.evt.clientY);
+                    }}
+                    onDragStart={start}
+                    onDragMove={(e) => onPreview({ ...shape, position: position(e.target, shape) })}
+                    onDragEnd={(e) => {
+                      const next = { ...shape, position: position(e.target, shape) };
+                      const final = project(next);
+                      e.target.position({ x: origin.x + final.x, y: origin.y + final.y });
+                      onCommit(next, front, false);
+                    }}
+                    onTransformEnd={(e) => {
+                      const target = e.target;
+                      const resized = {
+                        ...shape,
+                        size: {
+                          ...shape.size,
+                          width: Math.max(1, Math.round((target.width() * target.scaleX()) / scale)),
+                          depth: Math.max(1, Math.round((target.height() * target.scaleY()) / scale)),
+                        },
+                      };
+                      const next = { ...resized, position: position(target, resized) };
+                      target.scale({ x: 1, y: 1 });
+                      target.position({ x, y });
+                      onCommit(next, front, true);
+                    }}
+                  />
+                  {!muted &&
+                    rect.height * view.zoom >= palette.fontSize + 8 &&
+                    rect.width * view.zoom >= 24 && (
+                      <Label
+                        x={x}
+                        y={y}
+                        width={rect.width}
+                        height={rect.height}
+                        padding={4 / view.zoom}
+                        text={(selected ? '✓ ' : '') + text}
+                        ellipsis
+                        wrap="none"
+                        fill={palette.ink}
+                        fontFamily={palette.font}
+                        fontSize={palette.fontSize / view.zoom}
+                        listening={false}
+                      />
+                    )}
+                </Fragment>
+              );
+            })}
+          {front && !rack && (
+            <Line
+              points={[origin.x, bottom - cut * scale, origin.x + size.width * scale, bottom - cut * scale]}
+              dash={[4, 4]}
+              stroke={palette.warning}
+              listening={false}
+            />
+          )}
+          {canResize && !saving && (
+            <Transformer
+              ref={transformer}
+              rotateEnabled={false}
+              keepRatio={false}
+              flipEnabled={false}
+              anchorFill={palette.surface}
+              anchorStroke={palette.accent}
+              borderStroke={palette.accent}
+            />
+          )}
+        </Layer>
+      </Stage>
+      <span className="scale-label">
+        {hover ?? mmToCm(grid) + ' cm grid · ' + Math.round(view.zoom * 100) + '%'}
+      </span>
+    </div>
+  );
 }

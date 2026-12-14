@@ -163,6 +163,11 @@ pub(crate) fn snapshot_to_dto(snapshot: &Snapshot, state: &AppState) -> Snapshot
         .iter()
         .map(|template| (template.id, template))
         .collect();
+    let item_sizes: BTreeMap<_, _> = snapshot
+        .items
+        .iter()
+        .map(|item| (item.id, item.size))
+        .collect();
     let stock_lots = snapshot
         .stock
         .iter()
@@ -183,11 +188,10 @@ pub(crate) fn snapshot_to_dto(snapshot: &Snapshot, state: &AppState) -> Snapshot
                 placement: lot
                     .placement
                     .map(|placement| PointDto::from(placement.position)),
-                size: snapshot
-                    .items
-                    .iter()
-                    .find(|item| item.id == lot.item_id)
-                    .and_then(|item| item.size)
+                size: item_sizes
+                    .get(&lot.item_id)
+                    .copied()
+                    .flatten()
                     .map(SizeDto::from),
                 path: stuff_core::display_location(snapshot, &lot.location)
                     .unwrap_or_else(|_| "Unknown location".into()),
@@ -195,25 +199,29 @@ pub(crate) fn snapshot_to_dto(snapshot: &Snapshot, state: &AppState) -> Snapshot
         })
         .collect::<Vec<_>>();
 
+    let mut by_item: BTreeMap<&str, Vec<ItemLocationDto>> = BTreeMap::new();
+    for lot in &stock_lots {
+        by_item
+            .entry(&lot.item_id)
+            .or_default()
+            .push(ItemLocationDto {
+                lot_id: lot.id.clone(),
+                node_id: lot.node_id.clone(),
+                organizer_id: lot.organizer_id.clone(),
+                compartment_key: lot.compartment_key.clone(),
+                quantity: lot.quantity,
+                placement: lot.placement,
+                path: lot.path.clone(),
+            });
+    }
     let items = snapshot
         .items
         .iter()
         .map(|item| {
-            let locations = stock_lots
-                .iter()
-                .filter(|lot| lot.item_id == item.id.to_string())
-                .map(|lot| ItemLocationDto {
-                    lot_id: lot.id.clone(),
-                    node_id: lot.node_id.clone(),
-                    organizer_id: lot.organizer_id.clone(),
-                    compartment_key: lot.compartment_key.clone(),
-                    quantity: lot.quantity,
-                    placement: lot.placement,
-                    path: lot.path.clone(),
-                })
-                .collect::<Vec<_>>();
+            let id = item.id.to_string();
+            let locations = by_item.remove(id.as_str()).unwrap_or_default();
             ItemDto {
-                id: item.id.to_string(),
+                id,
                 name: item.name.clone(),
                 manufacturer: item.manufacturer.clone(),
                 manufacturer_part_number: item.manufacturer_part_number.clone(),

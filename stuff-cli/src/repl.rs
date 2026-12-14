@@ -18,10 +18,10 @@ pub async fn run(service: CoreAdapter, json: bool) -> Result<(), ServiceError> {
             break;
         }
         if let Some(path) = help_path(line) {
-            stderr
-                .write_all(help_text(&path)?.as_bytes())
-                .await
-                .map_err(io_error)?;
+            match help_text(&path) {
+                Ok(help) => stderr.write_all(help.as_bytes()).await.map_err(io_error)?,
+                Err(error) => super::print_error(&error, json),
+            }
         } else if !line.is_empty() {
             match parse_line(line) {
                 Ok(command) => {
@@ -32,6 +32,8 @@ pub async fn run(service: CoreAdapter, json: bool) -> Result<(), ServiceError> {
                             ),
                             json,
                         );
+                    } else if let Err(error) = service.refresh().await {
+                        super::print_error(&error, json);
                     } else if let Err(error) = super::dispatch(&service, command, json).await {
                         super::print_error(&error, json);
                     }

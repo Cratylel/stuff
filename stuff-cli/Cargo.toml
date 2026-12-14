@@ -19,6 +19,3 @@ tokio.workspace = true
 # The adapter module is the only place that should need to track StuffService's
 # concrete core API.
 stuff-core = { path = "../stuff-core" }
-
-[dev-dependencies]
-pretty_assertions.workspace = true

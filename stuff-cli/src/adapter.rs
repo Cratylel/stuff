@@ -135,6 +135,10 @@ pub struct CoreAdapter {
 }
 
 impl CoreAdapter {
+    pub async fn refresh(&self) -> Result<(), ServiceError> {
+        self.service.refresh().await.map(|_| ()).map_err(core_error)
+    }
+
     pub async fn migrate(database_url: &str) -> Result<(), ServiceError> {
         stuff_core::StuffService::migrate(database_url)
             .await

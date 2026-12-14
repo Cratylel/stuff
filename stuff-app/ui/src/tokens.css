@@ -1,0 +1,140 @@
+/* Ground Rules — generated from tokens.json */
+:root, [data-mantine-color-scheme="dark"] {
+  --surface-0: #17191c; /* Page and canvas background. Never a hue. */
+  --surface-1: #1d2024; /* Header, sidebars, panels and cards, on surface-0. */
+  --surface-2: #25292e; /* Inputs, table headers, cards inside panels, menus and dialogs, on surface-1. */
+  --surface-3: #2f343a; /* Inner groups, chips and segmented-control tracks, on surface-2. */
+  --divider: #363b42; /* Hairlines between panes and rows, and the border of menus and dialogs. Decorative only: never the only boundary of a control. */
+  --outline: #7d848d; /* Borders of inputs and controls; 3:1 or better on surface-0 to surface-3 in both themes. */
+  --ink: #e2e4e7; /* Primary text and icons on surface-0 to surface-3 and on every container. */
+  --ink-muted: #abb0b7; /* Secondary text and placeholders on surface-0 to surface-3. */
+  --accent: #ab98ce; /* Primary action fill, links, focus ring, selected marks and tab underline. Reads as text (4.5:1 or better) on surface-0 to surface-3 and on accent-container in both themes. One accent per interface. */
+  --on-accent: #1d1830; /* Text and icons on an accent fill. */
+  --accent-container: #383246; /* Selected row, tab or navigation indicator, and the only colored fill for a single-task screen. */
+  --on-accent-container: #f0eef7; /* Text and icons on accent-container. */
+  --error: #f2857a; /* Error text, icons and borders on surface-0 to surface-3, and the fill of a destructive button. Always with an icon or word. */
+  --on-error: #2b0f0c; /* Text and icons on an error fill. */
+  --error-container: #4a2522; /* Fill of an error message banner; text on it is ink. */
+  --warning: #e5b25d; /* Warning text, icons and borders on surface-0 to surface-3. Always with an icon or word. */
+  --warning-container: #44371f; /* Fill of a warning message banner; text on it is ink. */
+  --success: #66c79a; /* Success text, icons and borders on surface-0 to surface-3. Always with an icon or word. */
+  --success-container: #1f3d30; /* Fill of a success message banner; text on it is ink. */
+  --scrim: #00000066; /* Overlay behind a dialog. */
+}
+[data-mantine-color-scheme="light"] {
+  --surface-0: #f6f7f8;
+  --surface-1: #ffffff;
+  --surface-2: #eceef0;
+  --surface-3: #e0e3e6;
+  --divider: #dcdfe3;
+  --outline: #737a84;
+  --ink: #1b1d20;
+  --ink-muted: #525960;
+  --accent: #6a5b9a;
+  --on-accent: #ffffff;
+  --accent-container: #e7e1f4;
+  --on-accent-container: #2a2144;
+  --error: #b3261e;
+  --on-error: #ffffff;
+  --error-container: #fbe4e1;
+  --warning: #8a5a00;
+  --warning-container: #fdf0d5;
+  --success: #1d6b45;
+  --success-container: #dff3e8;
+  --scrim: #00000066;
+}
+:root {
+  --space-1: 4px; /* Icon-to-label gap, tight inline spacing. */
+  --space-2: 8px; /* Gap between items inside a group; minimum gap between separate targets. */
+  --space-3: 12px; /* Pane padding and padding of dense controls and rows. */
+  --space-4: 16px; /* Card and dialog padding; page gutter on mobile. */
+  --space-5: 24px; /* Gap between groups; page gutter on desktop. */
+  --space-6: 32px; /* Gap between sections. */
+  --space-7: 48px; /* Large section breaks. */
+  --space-8: 64px; /* Page-level margins. */
+  --radius-sm: 4px; /* Tags, badges and checkboxes. */
+  --radius-md: 6px; /* Buttons, inputs, list rows, chips, segmented controls and wide navigation indicators. */
+  --radius-lg: 8px; /* Cards, menus and dialogs. */
+  --radius-pill: 9999px; /* Only when width is at most twice the height. */
+  --control-sm: 28px; /* Height of controls and rows in dense lists and trees on desktop. Never smaller than 24px. */
+  --control-md: 32px; /* Height of default buttons, tabs, inputs and rows on desktop. */
+  --bar-height: 48px; /* Height of the app header and section toolbars. */
+  --target-touch: 48px; /* Minimum width and height of a tappable target on mobile. */
+  --state-hover: 0.08; /* Opacity of the hover layer, in the content color of the fill. */
+  --state-pressed: 0.1; /* Opacity of the pressed layer, in the content color of the fill. */
+  --opacity-disabled: 0.38; /* Opacity of a whole disabled control. */
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --text-title-lg: 600 20px/28px var(--font-sans); /* Page and dialog titles. */
+  --text-title-md: 600 14px/20px var(--font-sans); /* Section and pane headings. */
+  --text-body-lg: 400 16px/24px var(--font-sans); /* Body text on mobile. */
+  --text-body-md: 400 13px/20px var(--font-sans); /* Default body text, table cells and inputs on desktop. */
+  --text-label-md: 500 12px/16px var(--font-sans); /* Buttons, tabs, navigation items and form labels. */
+  --text-overline: 600 11px/16px var(--font-sans); /* Table headers and group labels. Set in uppercase. */
+  --text-code: 400 13px/20px var(--font-mono); /* Code blocks, inline code and literal data. */
+}
+.title-lg {
+  font-family: var(--font-sans);
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.title-md {
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.body-lg {
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.body-md {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.label-md {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.overline {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+.code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/inter-latin-ext-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}

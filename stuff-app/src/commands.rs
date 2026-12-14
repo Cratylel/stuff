@@ -180,8 +180,15 @@ pub(crate) struct FreshOrganizerInput {
 }
 
 #[tauri::command]
-pub(crate) async fn snapshot(state: SharedState<'_>) -> Result<SnapshotDto, String> {
-    Ok(snapshot_to_dto(&state.service.snapshot().await, &state))
+pub(crate) async fn snapshot(
+    state: SharedState<'_>,
+    refresh: Option<bool>,
+) -> Result<SnapshotDto, String> {
+    if refresh == Some(true) && matches!(state.mode, crate::BackendMode::Live) {
+        let latest = state.service.refresh().await.map_err(core_error)?;
+        return Ok(snapshot_to_dto(&latest, &state));
+    }
+    current_snapshot(&state).await
 }
 
 #[tauri::command]
@@ -365,14 +372,14 @@ pub(crate) async fn delete_storage_orphan_children(
     current_snapshot(&state).await
 }
 
-#[tauri::command]
-pub(crate) async fn add_or_create_item(
-    input: AddOrCreateItemInput,
-    state: SharedState<'_>,
-) -> Result<SnapshotDto, String> {
-    let compartment = match (input.organizer_id, input.compartment_key) {
-        (Some(organizer_id), Some(key)) => Some(stuff_core::inventory::CompartmentRef {
-            organizer_id: organizer_id
+fn stock_location(
+    node: String,
+    organizer: Option<String>,
+    key: Option<String>,
+) -> Result<stuff_core::StockLocation, String> {
+    let compartment = match (organizer, key) {
+        (Some(id), Some(key)) => Some(stuff_core::inventory::CompartmentRef {
+            organizer_id: id
                 .parse()
                 .map_err(|error| format!("Invalid organizer id: {error}"))?,
             key,
@@ -380,6 +387,95 @@ pub(crate) async fn add_or_create_item(
         (None, None) => None,
         _ => return Err("Choose a complete organizer compartment location".into()),
     };
+    Ok(stuff_core::StockLocation {
+        node_id: node_id(&node)?,
+        compartment,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PutBackInput {
+    item_id: String,
+    node_id: String,
+    organizer_id: Option<String>,
+    compartment_key: Option<String>,
+    quantity: i64,
+    item_size: Option<SizeDto>,
+    placement: Option<PointDto>,
+}
+
+#[tauri::command]
+pub(crate) async fn put_back(
+    input: PutBackInput,
+    state: SharedState<'_>,
+) -> Result<SnapshotDto, String> {
+    let lot = stuff_core::StockLot {
+        id: Default::default(),
+        item_id: input.item_id.parse().map_err(|_| "Invalid item id")?,
+        location: stock_location(input.node_id, input.organizer_id, input.compartment_key)?,
+        quantity: input.quantity,
+        placement: input.placement.map(|position| stuff_core::Placement {
+            position: core_point(position),
+        }),
+    };
+    state
+        .service
+        .add_stock_with_item_size(lot, input.item_size.map(core_size))
+        .await
+        .map_err(core_error)?;
+    current_snapshot(&state).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RenameItemInput {
+    item_id: String,
+    previous_name: String,
+    name: String,
+}
+
+#[tauri::command]
+pub(crate) async fn rename_item(
+    input: RenameItemInput,
+    state: SharedState<'_>,
+) -> Result<SnapshotDto, String> {
+    let id = input.item_id.parse().map_err(|_| "Invalid item id")?;
+    state
+        .service
+        .rename_item(id, &input.previous_name, &input.name)
+        .await
+        .map_err(core_error)?;
+    current_snapshot(&state).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CategoryInput {
+    item_id: String,
+    category: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn set_item_category(
+    input: CategoryInput,
+    state: SharedState<'_>,
+) -> Result<SnapshotDto, String> {
+    let id = input.item_id.parse().map_err(|_| "Invalid item id")?;
+    state
+        .service
+        .set_item_category(id, optional_text(input.category))
+        .await
+        .map_err(core_error)?;
+    current_snapshot(&state).await
+}
+
+#[tauri::command]
+pub(crate) async fn add_or_create_item(
+    input: AddOrCreateItemInput,
+    state: SharedState<'_>,
+) -> Result<SnapshotDto, String> {
+    let location = stock_location(input.node_id, input.organizer_id, input.compartment_key)?;
     state
         .service
         .add_or_create_item_with_stock(stuff_core::AddOrCreateItemSpec {
@@ -399,10 +495,7 @@ pub(crate) async fn add_or_create_item(
                 size: input.size.map(core_size),
                 metadata: Value::Null,
             },
-            location: stuff_core::StockLocation {
-                node_id: node_id(&input.node_id)?,
-                compartment,
-            },
+            location,
             quantity: input.quantity,
         })
         .await
@@ -430,25 +523,17 @@ pub(crate) async fn move_stock(
     input: MoveStockInput,
     state: SharedState<'_>,
 ) -> Result<SnapshotDto, String> {
-    let compartment = match (input.to_organizer_id, input.to_compartment_key) {
-        (Some(organizer_id), Some(key)) => Some(stuff_core::inventory::CompartmentRef {
-            organizer_id: organizer_id
-                .parse()
-                .map_err(|error| format!("Invalid organizer id: {error}"))?,
-            key,
-        }),
-        (None, None) => None,
-        _ => return Err("Choose a complete organizer compartment destination".into()),
-    };
+    let destination = stock_location(
+        input.to_node_id,
+        input.to_organizer_id,
+        input.to_compartment_key,
+    )?;
     state
         .service
         .move_stock_with_item_size(
             stuff_core::StockLotId::from_str(&input.from_lot_id)
                 .map_err(|error| format!("Invalid stock lot id: {error}"))?,
-            stuff_core::StockLocation {
-                node_id: node_id(&input.to_node_id)?,
-                compartment,
-            },
+            destination,
             input.quantity,
             input.item_size.map(core_size),
         )
@@ -502,12 +587,23 @@ pub(crate) async fn save_organizer_template(
             .map_err(core_error)?;
     } else {
         let snapshot = state.service.snapshot().await;
-        template.metadata = snapshot
+        let existing = snapshot
             .organizer_templates
             .iter()
             .find(|existing| existing.id == template.id)
-            .map(|existing| existing.metadata.clone())
             .ok_or_else(|| "Organizer type no longer exists".to_string())?;
+        template.metadata = existing.metadata.clone();
+        let ids = template
+            .cells
+            .iter()
+            .map(|cell| cell.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        template.dividers = existing
+            .dividers
+            .iter()
+            .filter(|edge| ids.contains(&edge.a) && ids.contains(&edge.b))
+            .cloned()
+            .collect();
         state
             .service
             .update_organizer_template(template)
@@ -648,7 +744,9 @@ fn core_cells(cells: Vec<CellInput>) -> Vec<stuff_core::PrimitiveCell> {
 }
 
 fn optional_text(value: Option<String>) -> Option<String> {
-    value.filter(|value| !value.trim().is_empty())
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn core_error(error: stuff_core::StuffError) -> String {

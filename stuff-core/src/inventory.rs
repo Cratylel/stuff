@@ -17,6 +17,24 @@ pub struct Item {
     pub metadata: serde_json::Value,
 }
 
+impl Item {
+    /// Pass a lower-case search string without spaces.
+    pub fn matches_search(&self, query: &str) -> bool {
+        self.id.to_string() == query
+            || format!(
+                "{} {} {} {} {}",
+                self.name,
+                self.manufacturer.as_deref().unwrap_or(""),
+                self.manufacturer_part_number.as_deref().unwrap_or(""),
+                self.category.as_deref().unwrap_or(""),
+                self.tags.join(" ")
+            )
+            .to_ascii_lowercase()
+            .replace(' ', "")
+            .contains(query)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StockLocation {
     pub node_id: NodeId,

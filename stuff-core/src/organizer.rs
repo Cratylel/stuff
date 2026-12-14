@@ -154,6 +154,13 @@ impl OrganizerTemplate {
         if ids.len() != self.cells.len() {
             return Err("organizer cell ids must be unique".into());
         }
+        let keys: BTreeSet<_> = ids
+            .iter()
+            .map(|id| format!("{}{}", id.row, id.column))
+            .collect();
+        if keys.len() != ids.len() {
+            return Err("organizer cells must have distinct compartment keys".into());
+        }
         for cell in &self.cells {
             let rect = cell.rect;
             if rect.width <= 0 || rect.depth <= 0 {

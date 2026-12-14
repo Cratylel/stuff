@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { PlacementPreview, Point3, Size3, Snapshot } from './types';
 
-export async function getSnapshot(): Promise<Snapshot> {
-  return invoke<Snapshot>('snapshot');
+export async function getSnapshot(refresh = false): Promise<Snapshot> {
+  return invoke<Snapshot>('snapshot', { refresh });
 }
 
 export function invokeSnapshot<T extends Record<string, unknown>>(command: string, input: T): Promise<Snapshot> {

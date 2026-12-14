@@ -31,12 +31,13 @@ does not require a second system or guesswork.
 
 ## Project layout
 
-The repository is a Rust workspace with three crates:
+The Rust workspace has four crates.
 
 - `stuff-core` contains the storage model, inventory rules, validation, search,
   PostgreSQL access, and the demo data.
 - `stuff-cli` provides the `stuff` command. It uses `stuff-core`, so it follows
   the same rules as the desktop app.
+- [`stuff-mcp`](stuff-mcp/README.md) exposes inventory and layout tools to local MCP clients over stdio.
 - `stuff-app` is a Tauri desktop app. The React frontend has Inventory, Layout,
   and Types tabs; its Rust commands call `stuff-core` instead of keeping a
   separate copy of the rules.

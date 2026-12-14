@@ -31,6 +31,7 @@ pub(crate) struct RackTemplateInput {
     pub name: String,
     pub outer_size: SizeDto,
     pub shelves: Vec<RackShelfInput>,
+    pub original_indices: Option<Vec<Option<usize>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,17 +92,30 @@ pub(crate) async fn save_rack_template(
             .map_err(core_error)?;
     } else {
         let snapshot = state.service.snapshot().await;
-        template.metadata = snapshot
+        let existing = snapshot
             .rack_templates
             .iter()
             .find(|existing| existing.id == template.id)
-            .map(|existing| existing.metadata.clone())
             .ok_or_else(|| "Rack type no longer exists".to_string())?;
-        state
-            .service
-            .update_rack_template(template)
-            .await
-            .map_err(core_error)?;
+        template.metadata = existing.metadata.clone();
+        if let Some(indices) = input.original_indices {
+            for (shelf, original) in template.shelves.iter_mut().zip(&indices) {
+                if let Some(old) = original.and_then(|i| existing.shelves.get(i)) {
+                    shelf.metadata = old.metadata.clone();
+                }
+            }
+            state
+                .service
+                .update_rack_shelves(template, indices, snapshot.revision)
+                .await
+                .map_err(core_error)?;
+        } else {
+            state
+                .service
+                .update_rack_template(template)
+                .await
+                .map_err(core_error)?;
+        }
     }
     current_snapshot(&state).await
 }

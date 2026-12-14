@@ -21,7 +21,7 @@ export function parentOf(snapshot: Snapshot, node: StorageNode): StorageNode | u
 export function workspaceFor(snapshot: Snapshot, id: string): StorageNode | undefined {
   let current = snapshot.nodes.find((node) => node.id === id);
   while (current) {
-    if (['room', 'rack', 'shelf', 'drawer', 'cell_less_organizer', 'organizer', 'box', 'bin', 'loose', 'custom'].includes(current.kind)) return current;
+    if (current.kind !== 'fixture') return current;
     current = parentOf(snapshot, current);
   }
   return undefined;

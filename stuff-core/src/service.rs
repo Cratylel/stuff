@@ -13,6 +13,9 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock, broadcast};
 
+mod layout;
+pub use layout::LayoutEntry;
+
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -356,6 +359,10 @@ impl StuffService {
         listener.listen("stuff_changes").await?;
         Ok(ChangeListener { listener })
     }
+    pub async fn revision(&self) -> u64 {
+        self.state.read().await.revision
+    }
+
     pub async fn snapshot(&self) -> Snapshot {
         self.state.read().await.clone()
     }
@@ -602,17 +609,7 @@ impl StuffService {
         let mut items = Vec::new();
         let mut locations = Vec::new();
         for item in &s.items {
-            let hay = format!(
-                "{} {} {} {} {:?}",
-                item.name,
-                item.manufacturer.as_deref().unwrap_or(""),
-                item.manufacturer_part_number.as_deref().unwrap_or(""),
-                item.category.as_deref().unwrap_or(""),
-                item.tags
-            )
-            .to_ascii_lowercase()
-            .replace(' ', "");
-            if hay.contains(&q) {
+            if item.matches_search(&q) {
                 let lots: Vec<_> = s
                     .stock
                     .iter()
@@ -663,9 +660,14 @@ impl StuffService {
         Ok(id)
     }
     pub async fn update_node(&self, node: StorageNode) -> Result<()> {
+        let mut next = self.snapshot().await;
+        Self::apply_node_update(&mut next, node)?;
+        self.commit(next, ChangeTopic::Storage).await
+    }
+
+    fn apply_node_update(next: &mut Snapshot, node: StorageNode) -> Result<()> {
         validate_name(&node.name, "storage node")?;
         validate_storage_kind(&node.kind)?;
-        let mut next = self.snapshot().await;
         if !next.nodes.iter().any(|existing| existing.id == node.id) {
             return Err(StuffError::NotFound(node.id.to_string()));
         }
@@ -691,7 +693,7 @@ impl StuffService {
                     "a typed organizer can only be converted to a cell-less organizer".into(),
                 ));
             }
-            if has_location_state(&next, node.id) {
+            if has_location_state(next, node.id) {
                 return Err(StuffError::Validation(
                     "clear organizer stock, reservations, and occupancy before removing its type"
                         .into(),
@@ -720,7 +722,7 @@ impl StuffService {
                 "a drawer cabinet instance must keep a drawer cabinet storage node".into(),
             ));
         }
-        if let Some((parent_id, kind)) = generated_node_parent(&next, node.id)
+        if let Some((parent_id, kind)) = generated_node_parent(next, node.id)
             && (node.parent_id != Some(parent_id) || node.kind != kind)
         {
             return Err(StuffError::Validation(
@@ -743,6 +745,11 @@ impl StuffService {
         {
             return Err(StuffError::Validation(
                 "updated storage kind cannot contain one or more existing children".into(),
+            ));
+        }
+        if !node.kind.accepts_inventory() && has_location_state(next, node.id) {
+            return Err(StuffError::Validation(
+                "clear stock, reservations and occupancy before converting to a fixture".into(),
             ));
         }
         let was_spatial = next
@@ -777,9 +784,12 @@ impl StuffService {
             .iter_mut()
             .find(|n| n.id == node.id)
             .ok_or_else(|| StuffError::NotFound(node.id.to_string()))?;
+        let id = node.id;
         *slot = node;
-        self.commit(next, ChangeTopic::Storage).await
+        validate_direct_stock(next, id)?;
+        Ok(())
     }
+
     pub async fn move_node(
         &self,
         id: NodeId,
@@ -927,12 +937,56 @@ impl StuffService {
                 "rack type id is required for update".into(),
             ));
         }
-        let mut next = self.snapshot().await;
+        let next = self.snapshot().await;
         let index = next
             .rack_templates
             .iter()
             .position(|existing| existing.id == template.id)
             .ok_or_else(|| StuffError::NotFound(template.id.to_string()))?;
+        self.apply_rack_template(next, index, template, None).await
+    }
+
+    /// The editor tracks original shelf indices across renames and deletions.
+    pub async fn update_rack_shelves(
+        &self,
+        template: RackTemplate,
+        originals: Vec<Option<usize>>,
+        revision: u64,
+    ) -> Result<()> {
+        template.validate().map_err(StuffError::Validation)?;
+        let next = self.snapshot().await;
+        if next.revision != revision {
+            return Err(StuffError::Conflict);
+        }
+        let index = next
+            .rack_templates
+            .iter()
+            .position(|old| old.id == template.id)
+            .ok_or_else(|| StuffError::NotFound(template.id.to_string()))?;
+        let mut seen = BTreeSet::new();
+        if originals.len() != template.shelves.len()
+            || originals
+                .iter()
+                .flatten()
+                .any(|&i| i >= next.rack_templates[index].shelves.len() || !seen.insert(i))
+        {
+            return Err(StuffError::Validation(
+                "invalid original shelf index".into(),
+            ));
+        }
+        self.apply_rack_template(next, index, template, Some(originals))
+            .await
+    }
+
+    async fn apply_rack_template(
+        &self,
+        mut next: Snapshot,
+        index: usize,
+        template: RackTemplate,
+        originals: Option<Vec<Option<usize>>>,
+    ) -> Result<()> {
+        let originals =
+            originals.unwrap_or_else(|| (0..template.shelves.len()).map(Some).collect());
         let instance_indices = next
             .rack_instances
             .iter()
@@ -944,8 +998,8 @@ impl StuffService {
             let obsolete_shelf_ids = instance
                 .shelf_ids
                 .iter()
-                .skip(template.shelves.len())
-                .copied()
+                .enumerate()
+                .filter_map(|(i, id)| (!originals.contains(&Some(i))).then_some(*id))
                 .collect::<Vec<_>>();
             for shelf_id in &obsolete_shelf_ids {
                 let has_children = next
@@ -986,9 +1040,8 @@ impl StuffService {
             }
             let mut shelf_ids = Vec::with_capacity(template.shelves.len());
             for (shelf_index, shelf) in template.shelves.iter().enumerate() {
-                let shelf_id = instance
-                    .shelf_ids
-                    .get(shelf_index)
+                let shelf_id = originals[shelf_index]
+                    .and_then(|i| instance.shelf_ids.get(i))
                     .copied()
                     .unwrap_or_else(NodeId::new);
                 let shelf_node = StorageNode {
@@ -1020,6 +1073,10 @@ impl StuffService {
             }
             next.nodes
                 .retain(|node| !obsolete_shelf_ids.contains(&node.id));
+            validate_direct_stock(&next, instance.rack_id)?;
+            for id in &shelf_ids {
+                validate_direct_stock(&next, *id)?;
+            }
             next.rack_instances[instance_index].shelf_ids = shelf_ids;
         }
         next.rack_templates[index] = template;
@@ -1859,6 +1916,49 @@ impl StuffService {
             created_item,
         })
     }
+    pub async fn rename_item(&self, id: ItemId, previous_name: &str, name: &str) -> Result<()> {
+        let name = name.trim();
+        validate_name(name, "item")?;
+        let mut next = self.snapshot().await;
+        let index = next
+            .items
+            .iter()
+            .position(|item| item.id == id)
+            .ok_or_else(|| StuffError::NotFound(id.to_string()))?;
+        let current = &next.items[index].name;
+        if current == name {
+            return Ok(());
+        }
+        if current != previous_name {
+            return Err(StuffError::Conflict);
+        }
+        // Adding stock resolves names without case or whitespace distinctions.
+        let identity = normalized_item_identity(name);
+        if normalized_item_identity(current) != identity
+            && next
+                .items
+                .iter()
+                .any(|item| item.id != id && normalized_item_identity(&item.name) == identity)
+        {
+            return Err(StuffError::Validation(
+                "An item already uses this name. Choose another name.".into(),
+            ));
+        }
+        next.items[index].name = name.to_owned();
+        self.commit(next, ChangeTopic::Inventory).await
+    }
+
+    pub async fn set_item_category(&self, id: ItemId, category: Option<String>) -> Result<()> {
+        let mut next = self.snapshot().await;
+        let item = next
+            .items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| StuffError::NotFound(id.to_string()))?;
+        item.category = category;
+        self.commit(next, ChangeTopic::Inventory).await
+    }
+
     pub async fn update_item(&self, item: Item) -> Result<()> {
         validate_name(&item.name, "item")?;
         validate_size(item.size)?;
@@ -1906,7 +2006,15 @@ impl StuffService {
         })
         .await
     }
-    pub async fn add_stock(&self, mut lot: StockLot) -> Result<StockLotId> {
+    pub async fn add_stock(&self, lot: StockLot) -> Result<StockLotId> {
+        self.add_stock_with_item_size(lot, None).await
+    }
+
+    pub async fn add_stock_with_item_size(
+        &self,
+        mut lot: StockLot,
+        item_size: Option<Size3>,
+    ) -> Result<StockLotId> {
         if lot.quantity <= 0 {
             return Err(StuffError::Validation(
                 "add quantity must be positive".into(),
@@ -1918,6 +2026,8 @@ impl StuffService {
         if !next.items.iter().any(|i| i.id == lot.item_id) {
             return Err(StuffError::NotFound(lot.item_id.to_string()));
         }
+        validate_size(item_size)?;
+        prepare_item_size(&mut next, lot.item_id, &lot.location, item_size)?;
         if !lot.id.0.is_nil() && next.stock.iter().any(|existing| existing.id == lot.id) {
             return Err(StuffError::Invalid("stock lot id already exists".into()));
         }
@@ -2032,28 +2142,12 @@ impl StuffService {
         }
         let source_id = next.stock[source_index].id;
         let item_id = next.stock[source_index].item_id;
-        if stock_location_is_spatial(&next, &destination)? {
-            let item = next
-                .items
-                .iter_mut()
-                .find(|item| item.id == item_id)
-                .ok_or_else(|| StuffError::NotFound(item_id.to_string()))?;
-            match (item.size, item_size) {
-                (Some(existing), Some(requested)) if existing != requested => {
-                    return Err(StuffError::Validation(
-                        "the item already has different dimensions".into(),
-                    ));
-                }
-                (None, Some(requested)) => item.size = Some(requested),
-                (None, None) => {
-                    return Err(StuffError::Validation(
-                        "item dimensions are required when moving stock directly into a room, rack, or shelf"
-                            .into(),
-                    ));
-                }
-                _ => {}
-            }
+        if next.stock[source_index].location == destination {
+            return Err(StuffError::Validation(
+                "choose a different destination".into(),
+            ));
         }
+        prepare_item_size(&mut next, item_id, &destination, item_size)?;
         let target_index = next
             .stock
             .iter()
@@ -2314,6 +2408,48 @@ fn stock_location_is_spatial(snapshot: &Snapshot, location: &StockLocation) -> R
     Ok(location.compartment.is_none() && node.kind.has_spatial_stock())
 }
 
+fn prepare_item_size(
+    next: &mut Snapshot,
+    item_id: ItemId,
+    destination: &StockLocation,
+    item_size: Option<Size3>,
+) -> Result<()> {
+    if stock_location_is_spatial(next, destination)? {
+        let item = next
+            .items
+            .iter_mut()
+            .find(|item| item.id == item_id)
+            .ok_or_else(|| StuffError::NotFound(item_id.to_string()))?;
+        match (item.size, item_size) {
+            (Some(existing), Some(requested)) if existing != requested => {
+                return Err(StuffError::Validation(
+                    "the item already has different dimensions".into(),
+                ));
+            }
+            (None, Some(requested)) => item.size = Some(requested),
+            (None, None) => {
+                return Err(StuffError::Validation(
+                    "item dimensions are required for direct stock in a room, rack, or shelf"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_direct_stock(snapshot: &Snapshot, id: NodeId) -> Result<()> {
+    for lot in snapshot
+        .stock
+        .iter()
+        .filter(|lot| lot.location.node_id == id)
+    {
+        validate_stock_lot_geometry(snapshot, lot)?;
+    }
+    Ok(())
+}
+
 fn validate_stock_lot_geometry(snapshot: &Snapshot, lot: &StockLot) -> Result<()> {
     validate_stock_location(snapshot, &lot.location)?;
     let spatial = stock_location_is_spatial(snapshot, &lot.location)?;
@@ -2391,22 +2527,13 @@ fn placement_for_new_stock_lot(snapshot: &Snapshot, lot: &StockLot) -> Result<Op
         })?;
     validate_size(Some(size))?;
 
-    let obstacles = snapshot
-        .stock
-        .iter()
-        .filter(|existing| existing.location.node_id == lot.location.node_id)
-        .filter_map(|existing| {
-            Some(Aabb {
-                origin: existing.placement?.position,
-                size: snapshot
-                    .items
-                    .iter()
-                    .find(|item| item.id == existing.item_id)?
-                    .size?,
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut candidates = vec![Point3::default()];
+    let obstacles = workspace_obstacles(snapshot, node.id, None);
+    // Prefer a returned lot's former position if it still fits and is free.
+    let mut candidates = Vec::new();
+    if let Some(previous) = lot.placement {
+        candidates.push(previous.position);
+    }
+    candidates.push(Point3::default());
     for obstacle in &obstacles {
         if node.kind == StorageKind::Rack {
             candidates.extend([
@@ -2515,22 +2642,53 @@ fn first_available_placement(
     let parent_id = parent_id?;
     let parent_size = nodes.iter().find(|node| node.id == parent_id)?.size?;
     let size = size?;
-    let parent = Aabb {
-        origin: Point3::default(),
-        size: parent_size,
-    };
-    let siblings = nodes
+    let siblings = child_bounds(nodes, parent_id, Some(node_id)).collect::<Vec<_>>();
+    first_free_placement(parent_size, size, &siblings)
+}
+
+fn child_bounds(
+    nodes: &[StorageNode],
+    parent: NodeId,
+    exclude: Option<NodeId>,
+) -> impl Iterator<Item = Aabb> {
+    nodes
         .iter()
-        .filter(|node| node.parent_id == Some(parent_id) && node.id != node_id)
+        .filter(move |node| node.parent_id == Some(parent) && Some(node.id) != exclude)
         .filter_map(|node| {
             Some(Aabb {
                 origin: node.placement?.position,
                 size: node.size?,
             })
         })
-        .collect::<Vec<_>>();
+}
+
+fn workspace_obstacles(snapshot: &Snapshot, parent: NodeId, exclude: Option<NodeId>) -> Vec<Aabb> {
+    let stock = snapshot
+        .stock
+        .iter()
+        .filter(|lot| lot.location.node_id == parent && lot.quantity > 0)
+        .filter_map(|lot| {
+            Some(Aabb {
+                origin: lot.placement?.position,
+                size: snapshot
+                    .items
+                    .iter()
+                    .find(|item| item.id == lot.item_id)?
+                    .size?,
+            })
+        });
+    child_bounds(&snapshot.nodes, parent, exclude)
+        .chain(stock)
+        .collect()
+}
+
+fn first_free_placement(parent_size: Size3, size: Size3, siblings: &[Aabb]) -> Option<Placement> {
+    let parent = Aabb {
+        origin: Point3::default(),
+        size: parent_size,
+    };
     let mut candidates = vec![Point3::default()];
-    for sibling in &siblings {
+    for sibling in siblings {
         candidates.extend([
             Point3 {
                 x: sibling.max_x(),
@@ -2841,6 +2999,14 @@ impl StuffService {
         }
         proposed.size = Some(template.size);
         next.nodes[node_index] = proposed;
+        for lot in next
+            .stock
+            .iter_mut()
+            .filter(|lot| lot.location.node_id == node_id)
+        {
+            lot.placement = None;
+        }
+        validate_direct_stock(&next, node_id)?;
         self.commit(next, ChangeTopic::Organizer).await
     }
 
@@ -3530,7 +3696,7 @@ fn normalized_item_identity(value: &str) -> String {
         .collect()
 }
 
-fn exact_item_identity_matches(items: &[Item], requested: &Item) -> Vec<Item> {
+pub fn exact_item_identity_matches(items: &[Item], requested: &Item) -> Vec<Item> {
     let name = normalized_item_identity(&requested.name);
     let part_number = requested
         .manufacturer_part_number
@@ -3589,7 +3755,8 @@ pub fn resolve_location_selector(
             };
             let path = display_location(snapshot, &location).unwrap_or_default();
             let normalized_path = path.to_ascii_lowercase();
-            if normalized_path == q
+            if format!("{}:{}", organizer.id, compartment.key).eq_ignore_ascii_case(&q)
+                || normalized_path == q
                 || normalized_path.ends_with(&format!(" / {q}"))
                 || compartment.key.to_ascii_lowercase() == q
             {
@@ -4230,6 +4397,193 @@ mod tests {
                 .map(|lot| lot.quantity)
                 .sum::<i64>(),
             18
+        );
+    }
+
+    #[tokio::test]
+    async fn pick_last_then_put_back_uses_original_item_and_validates_geometry() {
+        let service = StuffService::demo();
+        let initial = service.snapshot().await;
+        let mut lot = initial.stock[0].clone();
+        assert!(
+            service
+                .move_stock(lot.id, lot.location.clone(), 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(service.snapshot().await.revision, initial.revision);
+        service.adjust_stock(lot.id, -lot.quantity).await.unwrap();
+        lot.id = StockLotId::default();
+        let replacement = service.add_stock(lot.clone()).await.unwrap();
+        let after = service.snapshot().await;
+        let restored = after.stock.iter().find(|l| l.id == replacement).unwrap();
+        assert_eq!(restored.item_id, lot.item_id);
+        assert_eq!(restored.quantity, lot.quantity);
+        assert_eq!(restored.location, lot.location);
+        assert_eq!(after.items.len(), initial.items.len());
+
+        let mut room = initial.nodes[0].clone();
+        lot.location = StockLocation {
+            node_id: room.id,
+            compartment: None,
+        };
+        let size = initial
+            .items
+            .iter()
+            .find(|i| i.id == lot.item_id)
+            .unwrap()
+            .size
+            .unwrap_or(Size3 {
+                width: 120,
+                depth: 80,
+                height: 40,
+            });
+        let id = service
+            .add_stock_with_item_size(lot, Some(size))
+            .await
+            .unwrap();
+        let placed = service.snapshot().await;
+        assert!(
+            placed
+                .stock
+                .iter()
+                .find(|l| l.id == id)
+                .unwrap()
+                .placement
+                .is_some()
+        );
+        room.size = Some(Size3 {
+            width: 1,
+            depth: 1,
+            height: 1,
+        });
+        assert!(service.update_node(room).await.is_err());
+        assert_eq!(placed.revision, service.snapshot().await.revision);
+    }
+
+    #[tokio::test]
+    async fn removing_an_earlier_shelf_keeps_later_shelves_and_their_children() {
+        let service = StuffService::demo();
+        let room = service.snapshot().await.nodes[0].id;
+        let mut template = RackTemplate {
+            id: RackTemplateId::new(),
+            name: "Parts".into(),
+            outer_size: Size3 {
+                width: 500,
+                depth: 500,
+                height: 1200,
+            },
+            shelves: (0..3)
+                .map(|i| RackShelfTemplate {
+                    name: format!("Shelf {i}"),
+                    altitude: 300 * i,
+                    usable_height: 200,
+                    metadata: serde_json::Value::Null,
+                })
+                .collect(),
+            metadata: serde_json::Value::Null,
+        };
+        service
+            .create_rack_template(template.clone())
+            .await
+            .unwrap();
+        let rack = service
+            .create_rack_from_template(CreateRackFromTemplateSpec {
+                template_id: template.id,
+                rack_name: "Rack".into(),
+                room_id: room,
+                placement: None,
+                metadata: serde_json::Value::Null,
+            })
+            .await
+            .unwrap();
+        let before = service.snapshot().await;
+        let ids = &before
+            .rack_instances
+            .iter()
+            .find(|r| r.rack_id == rack)
+            .unwrap()
+            .shelf_ids;
+        let child = service
+            .create_node(node("Box", StorageKind::Box, Some(ids[2])))
+            .await
+            .unwrap();
+        template.shelves.remove(1);
+        let revision = service.snapshot().await.revision;
+        assert!(
+            service
+                .update_rack_shelves(template.clone(), vec![Some(0), Some(1)], revision)
+                .await
+                .is_err()
+        );
+        service
+            .update_rack_shelves(template, vec![Some(0), Some(2)], revision)
+            .await
+            .unwrap();
+        let after = service.snapshot().await;
+        assert!(!after.nodes.iter().any(|n| n.id == ids[1]));
+        assert_eq!(
+            after
+                .nodes
+                .iter()
+                .find(|n| n.id == child)
+                .unwrap()
+                .parent_id,
+            Some(ids[2])
+        );
+        assert_eq!(
+            after
+                .rack_instances
+                .iter()
+                .find(|r| r.rack_id == rack)
+                .unwrap()
+                .shelf_ids,
+            vec![ids[0], ids[2]]
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_preserves_item_and_lots_and_rejects_stale_or_ambiguous_names() {
+        let service = StuffService::demo();
+        let before = service.snapshot().await;
+        let item = &before.items[0];
+        let other = &before.items[1];
+        assert!(
+            service
+                .rename_item(item.id, &item.name, "  ")
+                .await
+                .is_err()
+        );
+        let duplicate = format!(" {} ", other.name.to_uppercase().replace(' ', ""));
+        assert!(
+            service
+                .rename_item(item.id, &item.name, &duplicate)
+                .await
+                .is_err()
+        );
+        service
+            .rename_item(item.id, &item.name, "  Precision amplifier  ")
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.rename_item(item.id, &item.name, "Stale edit").await,
+            Err(StuffError::Conflict)
+        ));
+        service
+            .rename_item(item.id, &item.name, "Precision amplifier")
+            .await
+            .unwrap();
+        let mut after = service.snapshot().await;
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.items[0].name, "Precision amplifier");
+        after.items[0].name.clone_from(&item.name);
+        assert_eq!(
+            serde_json::to_value(after.items).unwrap(),
+            serde_json::to_value(before.items).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(after.stock).unwrap(),
+            serde_json::to_value(before.stock).unwrap()
         );
     }
 

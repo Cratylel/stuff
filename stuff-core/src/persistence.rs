@@ -1301,6 +1301,24 @@ mod tests {
             lot.item_id == item_id && lot.location.node_id == drawer_id && lot.quantity == 7
         }));
 
+        first
+            .rename_item(item_id, "Database item", "Renamed item")
+            .await
+            .unwrap();
+        let renamed = second.refresh().await.unwrap();
+        assert!(
+            renamed
+                .items
+                .iter()
+                .any(|item| item.id == item_id && item.name == "Renamed item")
+        );
+        assert!(
+            renamed
+                .stock
+                .iter()
+                .any(|lot| lot.id == stock_id && lot.item_id == item_id && lot.quantity == 7)
+        );
+
         first.adjust_stock(stock_id, -7).await.unwrap();
         let refreshed = second.refresh().await.unwrap();
         assert!(!refreshed.stock.iter().any(|lot| lot.id == stock_id));
